@@ -19,6 +19,8 @@
 
 //! Filter and projection translation for Beam SQL.
 
+use std::cmp::Ordering;
+use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions};
@@ -28,39 +30,52 @@ use arrow_select::filter::filter_record_batch;
 use beam::transforms::{DoFn, ParDo, ProcessContext};
 use beam::values::PCollection;
 use beam::{Error, Result};
-use datafusion::common::DFSchemaRef;
-use datafusion::logical_expr::Expr;
+use datafusion::common::{DFSchemaRef, plan_err};
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 use datafusion::physical_expr::PhysicalExpr;
 
-use crate::rel::{BeamRelNode, BeamSqlRelUtils, SqlRelContext, indent_plan};
+use crate::rel::{BeamRelNode, BeamSqlRelUtils, SqlRelContext, as_beam_rel, indent_plan};
 
 /// Filter and projection node for Beam SQL.
 ///
 /// A single Beam DoFn applies an optional predicate and the output projection to one Arrow Batch.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BeamFilterRel {
-    input: Box<dyn BeamRelNode>,
-    input_schema: DFSchemaRef,
+    input: Arc<LogicalPlan>,
     predicate: Option<Expr>,
     projection: Option<Vec<Expr>>,
-    output_schema: SchemaRef,
+    schema: DFSchemaRef,
 }
 
 impl BeamFilterRel {
     /// Creates a filter with an optional output projection.
     pub(crate) fn new(
-        input: Box<dyn BeamRelNode>,
-        input_schema: DFSchemaRef,
+        input: Arc<LogicalPlan>,
         predicate: Option<Expr>,
         projection: Option<Vec<Expr>>,
-        output_schema: SchemaRef,
+        schema: DFSchemaRef,
     ) -> Self {
         Self {
             input,
-            input_schema,
             predicate,
             projection,
-            output_schema,
+            schema,
         }
+    }
+
+    /// Returns the input logical plan.
+    pub(crate) fn input(&self) -> &Arc<LogicalPlan> {
+        &self.input
+    }
+
+    /// Returns the optional filter predicate.
+    pub(crate) fn predicate(&self) -> Option<&Expr> {
+        self.predicate.as_ref()
+    }
+
+    /// Returns the optional projection expressions.
+    pub(crate) fn projection(&self) -> Option<&[Expr]> {
+        self.projection.as_deref()
     }
 }
 
@@ -70,11 +85,14 @@ impl BeamRelNode for BeamFilterRel {
         &self,
         context: &SqlRelContext<'_>,
     ) -> Result<PCollection<ArrowRecordBatch>> {
-        let input = self.input.build_ptransform(context)?;
+        let input_rel = as_beam_rel(&self.input).map_err(|err| Error::msg(err.to_string()))?;
+        let input = input_rel.build_ptransform(context)?;
+        let input_schema = self.input.schema();
+        let output_schema = Arc::clone(self.schema.inner());
         let predicate = self
             .predicate
             .as_ref()
-            .map(|predicate| BeamSqlRelUtils::compile_expr(predicate, &self.input_schema))
+            .map(|predicate| BeamSqlRelUtils::compile_expr(predicate, input_schema))
             .transpose()?;
         let projection = self
             .projection
@@ -82,7 +100,7 @@ impl BeamRelNode for BeamFilterRel {
             .map(|expressions| {
                 expressions
                     .iter()
-                    .map(|expression| BeamSqlRelUtils::compile_expr(expression, &self.input_schema))
+                    .map(|expression| BeamSqlRelUtils::compile_expr(expression, input_schema))
                     .collect::<Result<Vec<_>>>()
             })
             .transpose()?;
@@ -92,10 +110,10 @@ impl BeamRelNode for BeamFilterRel {
             ParDo::new(FilterFn {
                 predicate,
                 projection,
-                output_schema: Arc::clone(&self.output_schema),
+                output_schema: Arc::clone(&output_schema),
             }),
         );
-        Ok(output.with_arrow_schema(&self.output_schema))
+        Ok(output.with_arrow_schema(&output_schema))
     }
 
     /// Formats the predicate, projection, and child plan for logging.
@@ -116,10 +134,130 @@ impl BeamRelNode for BeamFilterRel {
                     .join(", ")
             })
             .unwrap_or_default();
+
+        let child = as_beam_rel(&self.input)
+            .map(BeamRelNode::explain)
+            .unwrap_or_else(|_| self.input.display_indent().to_string());
         format!(
             "BeamFilterRel(predicate=[{predicate}], projection=[{projection}])\n{}",
-            indent_plan(&self.input.explain())
+            indent_plan(&child)
         )
+    }
+}
+
+impl UserDefinedLogicalNodeCore for BeamFilterRel {
+    fn name(&self) -> &str {
+        "BeamFilterRel"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        vec![self.input.as_ref()]
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        let mut exprs = Vec::new();
+        if let Some(predicate) = &self.predicate {
+            exprs.push(predicate.clone());
+        }
+        if let Some(projection) = &self.projection {
+            exprs.extend(projection.iter().cloned());
+        }
+        exprs
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let predicate = self
+            .predicate
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let projection = self
+            .projection
+            .as_ref()
+            .map(|expressions| {
+                expressions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        write!(
+            f,
+            "BeamFilterRel: predicate=[{predicate}], projection=[{projection}]"
+        )
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        exprs: Vec<Expr>,
+        inputs: Vec<LogicalPlan>,
+    ) -> datafusion::error::Result<Self> {
+        let mut inputs_iter = inputs.into_iter();
+        let Some(input) = inputs_iter.next() else {
+            return plan_err!("BeamFilterRel expects exactly 1 input, got 0");
+        };
+        if inputs_iter.next().is_some() {
+            return plan_err!("BeamFilterRel expects exactly 1 input");
+        }
+        let input = Arc::new(input);
+
+        let mut exprs_iter = exprs.into_iter();
+        let predicate = if self.predicate.is_some() {
+            let Some(predicate) = exprs_iter.next() else {
+                return plan_err!("BeamFilterRel expected a predicate expression");
+            };
+            Some(predicate)
+        } else {
+            None
+        };
+
+        let projection = if let Some(existing_projection) = &self.projection {
+            let projected: Vec<Expr> = exprs_iter.collect();
+            if projected.len() != existing_projection.len() {
+                return plan_err!(
+                    "BeamFilterRel expected {} projection expressions, got {}",
+                    existing_projection.len(),
+                    projected.len()
+                );
+            }
+            Some(projected)
+        } else {
+            if exprs_iter.next().is_some() {
+                return plan_err!("BeamFilterRel received unexpected projection expressions");
+            }
+            None
+        };
+
+        let schema = if projection.is_some() {
+            Arc::clone(&self.schema)
+        } else {
+            Arc::clone(input.schema())
+        };
+
+        Ok(Self {
+            input,
+            predicate,
+            projection,
+            schema,
+        })
+    }
+}
+
+impl PartialOrd for BeamFilterRel {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match self.predicate.partial_cmp(&other.predicate) {
+            Some(Ordering::Equal) => match self.projection.partial_cmp(&other.projection) {
+                Some(Ordering::Equal) => self.input.partial_cmp(&other.input),
+                ord => ord,
+            },
+            ord => ord,
+        }
+        .filter(|cmp| *cmp != Ordering::Equal || self == other)
     }
 }
 

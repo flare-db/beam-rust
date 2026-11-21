@@ -19,34 +19,30 @@
 //! DataFusion query planning for Beam SQL.
 //!
 //! The planner registers input table schemas as empty DataFusion tables. It uses those schemas to
-//! resolve names and plan each query. It then translates supported logical nodes into Beam
-//! relational nodes.
+//! resolve names, optimize each query, and rewrite supported logical nodes into Beam relational
+//! extensions via [`BeamRuleSets`].
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::rel::{BeamFilterRel, BeamJoinRel, BeamTableScanRel};
 use datafusion::catalog::empty::EmptyTable;
-use datafusion::common::TableReference;
-use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::LogicalPlan;
+use datafusion::optimizer::{Optimizer, OptimizerContext};
 use datafusion::prelude::SessionContext;
 
-use crate::rel::{BeamPCollectionTable, BeamRelNode};
+use crate::rel::{BeamPCollectionTable, as_beam_rel, validate_beam_plan};
+use crate::rule::BeamRuleSets;
 use crate::sql_transform::SqlTransformError;
 
 /// Plans SQL queries against registered Arrow table schemas.
 #[derive(Clone)]
 pub struct DataFusionQueryPlanner {
     ctx: SessionContext,
-    partition_size: usize,
 }
 
 impl DataFusionQueryPlanner {
     /// Registers the table names and schemas for query planning.
-    pub fn new(
-        tables: &BTreeMap<String, BeamPCollectionTable>,
-        partition_size: usize,
-    ) -> Result<Self, SqlTransformError> {
+    pub fn new(tables: &BTreeMap<String, BeamPCollectionTable>) -> Result<Self, SqlTransformError> {
         let ctx = SessionContext::new();
         for (name, table) in tables {
             ctx.register_table(
@@ -54,131 +50,73 @@ impl DataFusionQueryPlanner {
                 Arc::new(EmptyTable::new(Arc::clone(&table.schema))),
             )?;
         }
-        Ok(Self {
-            ctx,
-            partition_size,
-        })
+        Ok(Self { ctx })
     }
 
-    /// Parses and optimizes a query, then translates its logical plan for BeamRelNode.
-    pub async fn build_plan(
-        &self,
-        sql_statement: &str,
-    ) -> Result<Box<dyn BeamRelNode>, SqlTransformError> {
+    /// Parses, optimizes, and rewrites a SQL query into a validated Beam logical plan.
+    pub async fn build_plan(&self, sql_statement: &str) -> Result<LogicalPlan, SqlTransformError> {
         tracing::info!("SQL:\n{sql_statement}");
         let state = self.ctx.state();
-        let plan = state.create_logical_plan(sql_statement).await?;
-        let plan = state.optimize(&plan)?;
-        tracing::info!("SQLPlan>\n{plan}");
 
-        let beam_plan = self.translate_plan(&plan)?;
-        tracing::info!("BEAMPlan>\n{}", beam_plan.explain());
-        Ok(beam_plan)
+        let logical_plan = state.create_logical_plan(sql_statement).await?;
+        let optimized_logical_plan = state.optimize(&logical_plan)?;
+        tracing::info!("SQLPlan>\n{optimized_logical_plan}");
+        // Re-write Datafusion logical plans into BeamRelNodes
+        let optimizer = Optimizer::with_rules(BeamRuleSets::get_rule_sets());
+        let plan =
+            optimizer.optimize(optimized_logical_plan, &OptimizerContext::new(), |_, _| {})?;
+        validate_beam_plan(&plan)?;
+        let root = as_beam_rel(&plan)?;
+        tracing::info!("BEAMPlan>\n{}", root.explain());
+        Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use arrow_io::ArrowRecordBatch;
+    use arrow_schema::{DataType, Field, Schema};
+    use beam::pipeline::Pipeline;
+    use beam::transforms::Create;
+
+    use crate::planner::DataFusionQueryPlanner;
+    use crate::rel::{BeamPCollectionTable, validate_beam_plan};
+
+    fn planner_with_table() -> DataFusionQueryPlanner {
+        let pipeline = Pipeline::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let upstream = pipeline.apply("Create", Create::new(Vec::<ArrowRecordBatch>::new()));
+        let tables = BTreeMap::from([("t".to_string(), BeamPCollectionTable { upstream, schema })]);
+        DataFusionQueryPlanner::new(&tables).expect("planner")
     }
 
-    /// Translates supported DataFusion logical nodes into Beam relational nodes.
-    fn translate_plan(
-        &self,
-        plan: &LogicalPlan,
-    ) -> Result<Box<dyn BeamRelNode>, SqlTransformError> {
-        match plan {
-            LogicalPlan::TableScan(scan) => Ok(Box::new(BeamTableScanRel::new(
-                Self::table_name(&scan.table_name),
-                scan.projection.clone(),
-                Arc::new(scan.projected_schema.as_arrow().clone()),
-            ))),
-            LogicalPlan::SubqueryAlias(alias) => self.translate_plan(&alias.input),
-            LogicalPlan::Filter(filter) => {
-                let input = self.translate_plan(&filter.input)?;
-                Ok(Box::new(BeamFilterRel::new(
-                    input,
-                    Arc::clone(filter.input.schema()),
-                    Some(filter.predicate.clone()),
-                    None,
-                    Arc::new(filter.input.schema().as_arrow().clone()),
-                )))
-            }
-            LogicalPlan::Projection(projection) => {
-                let (base, predicate) = match projection.input.as_ref() {
-                    LogicalPlan::Filter(filter) => {
-                        (filter.input.as_ref(), Some(filter.predicate.clone()))
-                    }
-                    input => (input, None),
-                };
-                let input = self.translate_plan(base)?;
-                Ok(Box::new(BeamFilterRel::new(
-                    input,
-                    Arc::clone(base.schema()),
-                    predicate,
-                    Some(projection.expr.clone()),
-                    Arc::new(projection.schema.as_arrow().clone()),
-                )))
-            }
-            LogicalPlan::Join(join) => {
-                let left = self.translate_plan(&join.left)?;
-                let right = self.translate_plan(&join.right)?;
-                let (on, filter) = if join.on.is_empty() {
-                    (
-                        join.filter
-                            .as_ref()
-                            .map(Self::extract_equality_join_keys)
-                            .transpose()?
-                            .unwrap_or_default(),
-                        None,
-                    )
-                } else {
-                    (join.on.clone(), join.filter.clone())
-                };
-                let join = BeamJoinRel::new(
-                    left,
-                    right,
-                    Arc::clone(join.left.schema()),
-                    Arc::clone(join.right.schema()),
-                    on,
-                    filter,
-                    join.join_type,
-                    Arc::new(join.schema.as_arrow().clone()),
-                    join.null_equality,
-                    self.partition_size,
-                )?;
-                Ok(Box::new(join))
-            }
-            other => Err(SqlTransformError::message(format!(
-                "Beam SQL does not support logical plan node {}",
-                other.display()
-            ))),
-        }
+    #[tokio::test]
+    async fn builds_validated_beam_plan_for_supported_query() {
+        let planner = planner_with_table();
+        let plan = planner
+            .build_plan("SELECT id + 1 AS next_id FROM t WHERE id > 10")
+            .await
+            .expect("beam plan");
+        validate_beam_plan(&plan).expect("all nodes should be Beam extensions");
     }
 
-    /// Returns the unqualified table name from a DataFusion table reference.
-    fn table_name(table: &TableReference) -> String {
-        table.table().to_string()
-    }
-
-    /// Splits an equality condition into left and right key expressions.
-    fn extract_equality_join_keys(
-        expression: &Expr,
-    ) -> Result<Vec<(Expr, Expr)>, SqlTransformError> {
-        if let Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::And,
-            right,
-        }) = expression
-        {
-            let mut keys = Self::extract_equality_join_keys(left)?;
-            keys.extend(Self::extract_equality_join_keys(right)?);
-            return Ok(keys);
-        }
-        if let Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: Operator::Eq,
-            right,
-        }) = expression
-        {
-            return Ok(vec![((**left).clone(), (**right).clone())]);
-        }
-        Err(SqlTransformError::message(format!(
-            "BeamJoinRel supports equality join conditions only; found {expression}"
-        )))
+    #[tokio::test]
+    async fn rejects_unsupported_logical_plan_nodes() {
+        let planner = planner_with_table();
+        let err = planner
+            .build_plan("SELECT id, COUNT(*) FROM t GROUP BY id")
+            .await
+            .expect_err("aggregate should be rejected");
+        assert!(
+            err.to_string()
+                .contains("Beam SQL does not support logical plan node"),
+            "unexpected error: {err}"
+        );
     }
 }

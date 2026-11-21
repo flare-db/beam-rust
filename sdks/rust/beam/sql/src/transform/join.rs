@@ -123,7 +123,7 @@ impl PTransform<PCollectionList<ArrowRecordBatch>> for Join {
         let grouped = tuple.apply("CoGroupByPartition", CoGroupByKey::new());
 
         let joined = grouped.apply(
-            "HashJoin",
+            "HashJoinFn",
             ParDo::new(HashJoinFn::new(
                 self.left_expressions.clone(),
                 self.right_expressions.clone(),

@@ -26,24 +26,25 @@ use arrow_io::ArrowRecordBatch;
 use beam::values::PCollection;
 use beam::{Error, Result};
 use datafusion::common::DFSchemaRef;
-use datafusion::logical_expr::Expr;
+use datafusion::logical_expr::{Expr, LogicalPlan};
 use datafusion::logical_expr_common::columnar_value::ColumnarValue;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::prelude::SessionContext;
 
-use crate::rel::{BeamRelNode, SqlRelContext};
+use crate::rel::{SqlRelContext, as_beam_rel};
 use crate::sql_transform::SqlTransformError;
 
 /// Utilities shared by Beam relational nodes.
 pub(crate) struct BeamSqlRelUtils;
 
 impl BeamSqlRelUtils {
-    /// Expands a translated rel tree through its common PCollection boundary.
+    /// Expands a Beam logical plan through its common PCollection boundary.
     pub(crate) fn to_pcollection(
-        node: &dyn BeamRelNode,
+        plan: &LogicalPlan,
         context: &SqlRelContext<'_>,
     ) -> Result<PCollection<ArrowRecordBatch>, SqlTransformError> {
-        node.build_ptransform(context)
+        as_beam_rel(plan)?
+            .build_ptransform(context)
             .map_err(SqlTransformError::from)
     }
 

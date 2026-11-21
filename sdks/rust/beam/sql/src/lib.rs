@@ -24,6 +24,7 @@
 
 mod planner;
 mod rel;
+mod rule;
 mod sql_transform;
 mod transform;
 

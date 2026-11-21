@@ -19,32 +19,33 @@
 
 //! Table scan translation for Beam SQL.
 
+use std::cmp::Ordering;
+use std::fmt;
+
 use arrow_io::{ArrowRecordBatch, ArrowRecordBatchPCollectionExt};
-use arrow_schema::SchemaRef;
 use beam::transforms::{DoFn, ParDo, ProcessContext};
 use beam::values::PCollection;
 use beam::{Error, Result};
+use datafusion::common::{DFSchemaRef, plan_err};
+use datafusion::logical_expr::{Expr, LogicalPlan, UserDefinedLogicalNodeCore};
 
 use crate::rel::{BeamRelNode, SqlRelContext};
 
 /// Reads one registered Arrow table and applies the scan projection.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct BeamTableScanRel {
     table: String,
     projection: Option<Vec<usize>>,
-    projected_schema: SchemaRef,
+    schema: DFSchemaRef,
 }
 
 impl BeamTableScanRel {
     /// Creates a scan for a registered table with an optional column projection.
-    pub(crate) fn new(
-        table: String,
-        projection: Option<Vec<usize>>,
-        projected_schema: SchemaRef,
-    ) -> Self {
+    pub(crate) fn new(table: String, projection: Option<Vec<usize>>, schema: DFSchemaRef) -> Self {
         Self {
             table,
             projection,
-            projected_schema,
+            schema,
         }
     }
 }
@@ -77,7 +78,7 @@ impl BeamRelNode for BeamTableScanRel {
         } else {
             input
         };
-        Ok(output.with_arrow_schema(&self.projected_schema))
+        Ok(output.with_arrow_schema(self.schema.inner()))
     }
 
     /// Formats the table name and projected fields for logging.
@@ -87,7 +88,8 @@ impl BeamRelNode for BeamTableScanRel {
             .as_ref()
             .map(|_| {
                 let fields = self
-                    .projected_schema
+                    .schema
+                    .inner()
                     .fields()
                     .iter()
                     .map(|field| field.name().as_str())
@@ -97,6 +99,70 @@ impl BeamRelNode for BeamTableScanRel {
             })
             .unwrap_or_default();
         format!("BeamTableScanRel(table=[[{}]]{projection})", self.table)
+    }
+}
+
+impl UserDefinedLogicalNodeCore for BeamTableScanRel {
+    fn name(&self) -> &str {
+        "BeamTableScanRel"
+    }
+
+    fn inputs(&self) -> Vec<&LogicalPlan> {
+        Vec::new()
+    }
+
+    fn schema(&self) -> &DFSchemaRef {
+        &self.schema
+    }
+
+    fn expressions(&self) -> Vec<Expr> {
+        Vec::new()
+    }
+
+    fn fmt_for_explain(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let projection = self
+            .projection
+            .as_ref()
+            .map(|_| {
+                let fields = self
+                    .schema
+                    .inner()
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(", projection=[{fields}]")
+            })
+            .unwrap_or_default();
+        write!(f, "BeamTableScanRel: table=[[{}]]{projection}", self.table)
+    }
+
+    fn with_exprs_and_inputs(
+        &self,
+        exprs: Vec<Expr>,
+        inputs: Vec<LogicalPlan>,
+    ) -> datafusion::error::Result<Self> {
+        if !exprs.is_empty() {
+            return plan_err!(
+                "BeamTableScanRel expects 0 expressions, got {}",
+                exprs.len()
+            );
+        }
+        if !inputs.is_empty() {
+            return plan_err!("BeamTableScanRel expects 0 inputs, got {}", inputs.len());
+        }
+        Ok(self.clone())
+    }
+}
+
+impl PartialOrd for BeamTableScanRel {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match self.table.cmp(&other.table) {
+            Ordering::Equal => self.projection.partial_cmp(&other.projection),
+            ord => Some(ord),
+        }
+        .filter(|cmp| *cmp != Ordering::Equal || self == other)
     }
 }
 

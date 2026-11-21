@@ -123,11 +123,11 @@ impl SqlTransform {
                 ));
             }
 
-            let planner = DataFusionQueryPlanner::new(&tables, self.partition_size)?;
-            let node = futures::executor::block_on(planner.build_plan(&self.query))?;
+            let planner = DataFusionQueryPlanner::new(&tables)?;
+            let plan = futures::executor::block_on(planner.build_plan(&self.query))?;
 
-            let context = SqlRelContext::new(&tables);
-            BeamSqlRelUtils::to_pcollection(node.as_ref(), &context)
+            let context = SqlRelContext::new(&tables, self.partition_size);
+            BeamSqlRelUtils::to_pcollection(&plan, &context)
         });
 
         match result {
