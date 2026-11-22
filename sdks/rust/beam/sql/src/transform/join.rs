@@ -19,12 +19,13 @@
 
 //! Hash-partitioned Arrow join transform.
 
-use std::sync::Arc;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use arrow_io::{ArrowRecordBatch, ArrowRecordBatchPCollectionExt};
 use arrow_schema::{Schema as ArrowSchema, SchemaRef};
-use beam::coders::DefaultCoder;
+use beam::coders::{BeamIterable, DefaultCoder};
 use beam::internals::PipelineInternals;
 use beam::pipeline::{Pipeline, PipelineError};
 use beam::transforms::{
@@ -32,17 +33,19 @@ use beam::transforms::{
 };
 use beam::values::{IsBounded, PCollection, PCollectionList};
 use beam::{Error, Result};
-use datafusion::common::NullEquality;
-use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::common::{DataFusionError, NullEquality};
+use datafusion::execution::TaskContext;
 use datafusion::logical_expr::JoinType;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr_common::metrics;
-use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::collect;
 use datafusion::physical_plan::joins::utils::build_join_schema;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
 use datafusion::physical_plan::repartition::BatchPartitioner;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionContext;
+use futures::StreamExt;
 
 /// Partitions two Arrow inputs and connects matching rows with a hash join.
 pub(crate) struct Join {
@@ -172,29 +175,19 @@ impl DoFn for HashJoinFn {
     type In = (i32, CoGbkResult);
     type Out = ArrowRecordBatch;
 
-    /// Joins both co-grouped inputs and emits each output batch.
+    /// Joins both co-grouped inputs and streams each output batch directly to Beam.
     fn process_element(
         &mut self,
         (_partition, grouped): Self::In,
         ctx: &mut ProcessContext<'_, Self::Out>,
     ) -> Result {
-        let left_batches = grouped
-            .get_vec::<ArrowRecordBatch>("left")?
-            .into_iter()
-            .map(ArrowRecordBatch::into_inner)
-            .collect::<Vec<_>>();
-        let right_batches = grouped
-            .get_vec::<ArrowRecordBatch>("right")?
-            .into_iter()
-            .map(ArrowRecordBatch::into_inner)
-            .collect::<Vec<_>>();
-
-        let left =
-            MemorySourceConfig::try_new_exec(&[left_batches], Arc::clone(&self.left_schema), None)?;
-        let right = MemorySourceConfig::try_new_exec(
-            &[right_batches],
+        let left = beam_iterable_exec(
+            Arc::clone(&self.left_schema),
+            grouped.get::<ArrowRecordBatch>("left")?,
+        )?;
+        let right = beam_iterable_exec(
             Arc::clone(&self.right_schema),
-            None,
+            grouped.get::<ArrowRecordBatch>("right")?,
         )?;
 
         let on = self
@@ -217,12 +210,80 @@ impl DoFn for HashJoinFn {
         )?;
 
         let plan: Arc<dyn ExecutionPlan> = Arc::new(join);
-        let batches = futures::executor::block_on(collect(plan, self.context.task_ctx()))?;
-        for batch in batches {
-            ctx.emit(ArrowRecordBatch::new(batch))?;
-        }
-        Ok(())
+        let mut stream = plan.execute(0, self.context.task_ctx())?;
+        futures::executor::block_on(async {
+            while let Some(batch) = stream.next().await {
+                ctx.emit(ArrowRecordBatch::new(batch?))?;
+            }
+            Ok::<(), Error>(())
+        })
     }
+}
+
+/// Bridges [`BeamIterable`] of Arrow batches into a DataFusion [`PartitionStream`].
+struct BeamIterablePartition {
+    schema: SchemaRef,
+    iterable: Mutex<Option<BeamIterable<ArrowRecordBatch>>>,
+}
+
+impl fmt::Debug for BeamIterablePartition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BeamIterablePartition")
+            .field("schema", &self.schema)
+            .finish()
+    }
+}
+
+impl PartitionStream for BeamIterablePartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let stream = match self.iterable.lock() {
+            Ok(mut guard) => match guard.take() {
+                Some(iterable) => futures::stream::iter(iterable.into_iter().map(|batch| {
+                    batch
+                        .map(ArrowRecordBatch::into_inner)
+                        .map_err(|err| DataFusionError::Execution(err.to_string()))
+                }))
+                .boxed(),
+                None => {
+                    futures::stream::once(futures::future::ready(Err(DataFusionError::Execution(
+                        "BeamIterablePartition cannot be executed more than once".to_string(),
+                    ))))
+                    .boxed()
+                }
+            },
+            Err(_) => futures::stream::once(futures::future::ready(Err(
+                DataFusionError::Execution("BeamIterablePartition lock was poisoned".to_string()),
+            )))
+            .boxed(),
+        };
+        Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            stream,
+        ))
+    }
+}
+
+/// Wraps a [`BeamIterable`] of Arrow batches in a streaming DataFusion [`ExecutionPlan`].
+fn beam_iterable_exec(
+    schema: SchemaRef,
+    iterable: BeamIterable<ArrowRecordBatch>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let partition: Arc<dyn PartitionStream> = Arc::new(BeamIterablePartition {
+        schema: Arc::clone(&schema),
+        iterable: Mutex::new(Some(iterable)),
+    });
+    Ok(Arc::new(StreamingTableExec::try_new(
+        schema,
+        vec![partition],
+        None,
+        [],
+        false,
+        None,
+    )?))
 }
 
 /// Records a construction error and returns a placeholder output for a bad `Join` input.
@@ -315,5 +376,88 @@ impl DoFn for PartitionFn {
             ctx.emit((id, ArrowRecordBatch::new(piece)))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use beam::coders::BeamIterable;
+    use datafusion::common::NullEquality;
+    use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+    use datafusion::prelude::SessionContext;
+
+    use super::*;
+
+    fn id_batch(schema: &SchemaRef, ids: Vec<i64>) -> ArrowRecordBatch {
+        let batch = RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(ids))])
+            .expect("batch");
+        ArrowRecordBatch::new(batch)
+    }
+
+    #[test]
+    fn hash_join_streams_probe_batches_lazily_from_beam_iterable() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let left_iterable = BeamIterable::from_vec(vec![id_batch(&schema, vec![1, 2])]);
+
+        let probe_pulled = Arc::new(AtomicUsize::new(0));
+        let pulled_counter = Arc::clone(&probe_pulled);
+        let probe_schema = Arc::clone(&schema);
+        let right_suffix = (0..3).map(move |idx| {
+            pulled_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(id_batch(&probe_schema, vec![idx + 1]))
+        });
+        let right_iterable = BeamIterable::with_suffix(Vec::new(), Box::new(right_suffix));
+
+        let left = beam_iterable_exec(Arc::clone(&schema), left_iterable).expect("left exec");
+        let right = beam_iterable_exec(Arc::clone(&schema), right_iterable).expect("right exec");
+        assert_eq!(
+            probe_pulled.load(Ordering::SeqCst),
+            0,
+            "probe iterable should not be drained before execution"
+        );
+
+        let on = vec![(
+            col("id", schema.as_ref()).expect("left col"),
+            col("id", schema.as_ref()).expect("right col"),
+        )];
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::Inner,
+            None,
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .expect("hash join");
+
+        let ctx = SessionContext::new();
+        let mut stream = join.execute(0, ctx.task_ctx()).expect("execute");
+        let mut matched_ids = Vec::new();
+        futures::executor::block_on(async {
+            while let Some(batch) = stream.next().await {
+                let batch = batch.expect("joined batch");
+                let ids = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("id col");
+                for i in 0..batch.num_rows() {
+                    matched_ids.push(ids.value(i));
+                }
+            }
+        });
+
+        assert_eq!(probe_pulled.load(Ordering::SeqCst), 3);
+        matched_ids.sort_unstable();
+        assert_eq!(matched_ids, vec![1, 2]);
     }
 }
