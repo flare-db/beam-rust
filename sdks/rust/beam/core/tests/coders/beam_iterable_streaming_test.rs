@@ -82,7 +82,7 @@ fn format_message<T: std::fmt::Debug>(result: Result<T, CoderError>) -> String {
     }
 }
 
-fn state_stream_message<T: std::fmt::Debug>(result: Result<T, CoderError>) -> String {
+pub(super) fn state_stream_message<T: std::fmt::Debug>(result: Result<T, CoderError>) -> String {
     match result {
         Err(CoderError::StateStream(msg)) => msg,
         other => panic!("expected a state stream error, got {other:?}"),
