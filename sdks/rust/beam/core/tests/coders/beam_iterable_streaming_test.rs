@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use beam_core::coders::{
-    BeamIterable, BeamIterableIntoIter, Coder, CoderError, Context, DefaultCoder, IterableCoder,
+    BeamIterable, BeamIterableTryIntoIter, Coder, CoderError, Context, DefaultCoder, IterableCoder,
     LengthPrefixed, StateStreamReader, VarIntCoder,
 };
 
@@ -55,10 +55,10 @@ fn decode_beam_vec<T: DefaultCoder>(bytes: &[u8], reader: &Arc<dyn StateStreamRe
 fn decode_iter<T: DefaultCoder>(
     bytes: &[u8],
     reader: &Arc<dyn StateStreamReader>,
-) -> BeamIterableIntoIter<T> {
+) -> BeamIterableTryIntoIter<T> {
     decode_nested::<BeamIterable<T>>(bytes, reader)
         .unwrap()
-        .into_iter()
+        .try_into_iter()
 }
 
 pub(super) fn counting_reader(
@@ -139,7 +139,10 @@ fn state_stream_open_and_page_errors_surface_for_eager_and_lazy_decodes() {
         Err("stream reset".to_string()),
         Ok(varints(&[99])),
     ]));
-    let items: Vec<_> = decode_iter::<i64>(&encoded, &reader).collect();
+    let items: Vec<beam_core::Result<i64>> = decode_nested::<BeamIterable<i64>>(&encoded, &reader)
+        .unwrap()
+        .into_iter()
+        .collect();
     assert_eq!(items.len(), 2, "the prefix element, the error, then fused");
     assert_eq!(*items[0].as_ref().unwrap(), 7);
     assert!(
