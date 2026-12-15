@@ -25,7 +25,8 @@ mod header;
 mod iterable;
 mod metadata;
 mod pane;
-mod standard;
+pub(crate) mod row;
+pub(crate) mod standard;
 mod timer;
 mod traits;
 mod traversal;
@@ -36,6 +37,7 @@ pub use header::WindowedHeader;
 pub use iterable::*;
 pub use metadata::*;
 pub use pane::*;
+pub use row::*;
 pub use standard::*;
 pub use timer::*;
 pub use traits::*;
@@ -94,4 +96,5 @@ pub const SUPPORTED_CODER_URNS: &[&str] = &[
     URN_WINDOWED_VALUE,
     URN_PARAM_WINDOWED_VALUE,
     URN_TIMER,
+    URN_ROW,
 ];
