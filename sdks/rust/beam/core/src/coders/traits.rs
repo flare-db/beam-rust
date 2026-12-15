@@ -149,6 +149,11 @@ pub trait Coder<T>: Send + Sync + 'static {
     fn encode(&self, value: &T, writer: &mut Vec<u8>, context: Context) -> Result<(), CoderError>;
 
     /// Decodes a value from `reader` using the framing rules of `context`.
+    ///
+    /// Return [`CoderError::Io`] with [`std::io::ErrorKind::UnexpectedEof`] only when `reader`
+    /// runs out of bytes mid-element. Paged state streams append more pages and retry on
+    /// `UnexpectedEof`. Map bounded frame or nested state EOF to [`CoderError::Format`] or
+    /// [`CoderError::StateStream`].
     fn decode(&self, reader: &mut &[u8], context: Context) -> Result<T, CoderError>;
 }
 
@@ -216,13 +221,15 @@ pub trait DefaultCoder: Send + Sync + Sized + 'static {
     fn encode_element(&self, writer: &mut Vec<u8>) -> Result<(), CoderError>;
 
     /// Decodes an element from `reader` in the element context of the type.
+    ///
+    /// Follows the [`Coder::decode`] `UnexpectedEof` contract.
     fn decode_element(reader: &mut &[u8]) -> Result<Self, CoderError>;
 
     /// Decodes a value from `reader` in `context` with optional schema, field map and state
     /// stream context.
     ///
-    /// Override this for a type that uses a schema, reads state-backed iterables or wraps one,
-    /// and pass `decode_cx` on to component decoders.
+    /// Override for schema- or state-aware types, forward `decode_cx`, and follow the
+    /// [`Coder::decode`] `UnexpectedEof` contract.
     fn decode_in_context(
         reader: &mut &[u8],
         context: Context,
