@@ -61,7 +61,10 @@ fn decode_iter<T: DefaultCoder>(
         .into_iter()
 }
 
-fn counting_reader(pages: Vec<Vec<u8>>, fetched: Arc<AtomicUsize>) -> Arc<dyn StateStreamReader> {
+pub(super) fn counting_reader(
+    pages: Vec<Vec<u8>>,
+    fetched: Arc<AtomicUsize>,
+) -> Arc<dyn StateStreamReader> {
     fn_reader(move |_| {
         let c = Arc::clone(&fetched);
         let pages = pages.clone();
