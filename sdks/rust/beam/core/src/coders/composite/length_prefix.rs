@@ -19,11 +19,12 @@
 
 //! Coders that write a varint byte length before the value.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::io::ErrorKind;
 
 use crate::coders::URN_LENGTH_PREFIX;
-use crate::coders::standard::{VarIntCoder, read_varint_len, take_bytes};
+use crate::coders::standard::{VarIntCoder, read_nested_bytes};
 use crate::coders::traits::{
     Coder, CoderError, CoderRegistry, Context, DecodeContext, DefaultCoder, FieldMap, FieldMapState,
 };
@@ -61,35 +62,57 @@ impl<T, C: Coder<T>> LengthPrefixCoder<T, C> {
     }
 }
 
+/// Appends a varint-length-prefixed payload to `buf`, reserving `*reserve` bytes before
+/// running `write`. Updates `*reserve` to the actual varint width and truncates `buf` back on
+/// error. Returns the payload byte length.
+#[doc(hidden)]
+pub fn write_length_prefixed<E>(
+    buf: &mut Vec<u8>,
+    reserve: &mut usize,
+    write: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+) -> Result<usize, E> {
+    let start = buf.len();
+    let reserved = *reserve;
+    buf.resize(start + reserved, 0);
+    let payload_start = start + reserved;
+    if let Err(err) = write(buf) {
+        buf.truncate(start);
+        return Err(err);
+    }
+    let payload_len = buf.len() - payload_start;
+    let mut len_bytes = [0u8; 10];
+    let len_size = VarIntCoder::encode_varint_bytes(payload_len as i64, &mut len_bytes);
+    match len_size.cmp(&reserved) {
+        Ordering::Equal => {}
+        Ordering::Greater => {
+            buf.resize(buf.len() + (len_size - reserved), 0);
+            buf.copy_within(payload_start..payload_start + payload_len, start + len_size);
+        }
+        Ordering::Less => {
+            buf.copy_within(payload_start..payload_start + payload_len, start + len_size);
+            buf.truncate(start + len_size + payload_len);
+        }
+    }
+    buf[start..start + len_size].copy_from_slice(&len_bytes[..len_size]);
+    *reserve = len_size;
+    Ok(payload_len)
+}
+
 impl<T: Send + Sync + 'static, C: Coder<T>> Coder<T> for LengthPrefixCoder<T, C> {
     fn urn(&self) -> &'static str {
         URN_LENGTH_PREFIX
     }
 
     fn encode(&self, value: &T, writer: &mut Vec<u8>, _context: Context) -> Result<(), CoderError> {
-        // Reserve 1 byte for the common short varint length, then encode directly into writer.
-        let start = writer.len();
-        writer.push(0);
-        if let Err(err) = self.inner.encode(value, writer, Context::WholeStream) {
-            writer.truncate(start);
-            return Err(err);
-        }
-        let payload_len = writer.len() - start - 1;
-        let mut len_bytes = [0u8; 10];
-        let len_size = VarIntCoder::encode_varint_bytes(payload_len as i64, &mut len_bytes);
-        if len_size == 1 {
-            writer[start] = len_bytes[0];
-        } else {
-            let extra = len_size - 1;
-            writer.resize(writer.len() + extra, 0);
-            writer.copy_within(start + 1..start + 1 + payload_len, start + len_size);
-            writer[start..start + len_size].copy_from_slice(&len_bytes[..len_size]);
-        }
+        let mut reserve = 1;
+        write_length_prefixed(writer, &mut reserve, |buf| {
+            self.inner.encode(value, buf, Context::WholeStream)
+        })?;
         Ok(())
     }
 
     fn decode(&self, reader: &mut &[u8], _context: Context) -> Result<T, CoderError> {
-        let mut frame = read_length_prefixed_frame(reader)?;
+        let mut frame = read_nested_bytes(reader)?;
         self.inner
             .decode(&mut frame, Context::WholeStream)
             .map_err(map_inner_eof)
@@ -178,12 +201,6 @@ impl<T: Send + Sync + 'static, C: Coder<T>> Coder<LengthPrefixed<T>> for LengthP
     }
 }
 
-/// Reads a length-prefixed payload. A negative length is an error, not a huge `usize`.
-fn read_length_prefixed_frame<'a>(reader: &mut &'a [u8]) -> Result<&'a [u8], CoderError> {
-    let len = read_varint_len(reader)?;
-    Ok(take_bytes(reader, len)?)
-}
-
 /// Converts EOF inside a complete frame to a format error so page streams do not buffer more
 /// pages expecting a split element.
 fn map_inner_eof(err: CoderError) -> CoderError {
@@ -212,7 +229,7 @@ impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {
     }
 
     fn skip_nested(reader: &mut &[u8]) -> Result<(), CoderError> {
-        read_length_prefixed_frame(reader).map(|_| ())
+        read_nested_bytes(reader).map(|_| ())
     }
 
     fn decode_in_context(
@@ -221,7 +238,7 @@ impl<T: DefaultCoder> DefaultCoder for LengthPrefixed<T> {
         decode_cx: &DecodeContext<'_>,
     ) -> Result<Self, CoderError> {
         // The frame has the same bytes in each context.
-        let mut frame = read_length_prefixed_frame(reader)?;
+        let mut frame = read_nested_bytes(reader)?;
         T::decode_in_context(&mut frame, Context::WholeStream, decode_cx)
             .map(LengthPrefixed)
             .map_err(map_inner_eof)

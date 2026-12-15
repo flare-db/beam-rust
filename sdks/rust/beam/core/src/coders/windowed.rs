@@ -26,11 +26,9 @@ use crate::Instant;
 
 use super::metadata::ElementMetadata;
 use super::pane::PaneInfo;
-use super::standard::{
-    VarIntCoder, encode_timestamp, read_be_i32, read_timestamp, read_varint_len, take_bytes,
-    write_count,
-};
+use super::standard::{VarIntCoder, encode_timestamp, read_be_i32, read_timestamp, write_count};
 use super::traits::{Coder, CoderError, Context};
+use super::traversal::skip_length_prefixed;
 use super::{URN_GLOBAL_WINDOW, URN_INTERVAL_WINDOW, URN_PARAM_WINDOWED_VALUE, URN_WINDOWED_VALUE};
 
 /// An interval window `[start, end)`.
@@ -364,8 +362,7 @@ impl<T, C: Coder<T>, W> ParamWindowedValueCoder<T, C, W> {
         let constants = WindowedValue::decode_header(&mut cursor, window_coder)?;
 
         // Skip the placeholder bytes element. The read checks that the payload has this shape.
-        let placeholder_len = read_varint_len(&mut cursor)?;
-        take_bytes(&mut cursor, placeholder_len)?;
+        skip_length_prefixed(&mut cursor)?;
 
         Ok(Self {
             element_coder,

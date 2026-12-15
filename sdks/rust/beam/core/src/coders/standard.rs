@@ -91,6 +91,12 @@ pub(super) fn read_varint_len(reader: &mut &[u8]) -> Result<usize, CoderError> {
     usize::try_from(len).map_err(|_| CoderError::Format(format!("Negative length: {len}")))
 }
 
+/// Reads a varint-length-prefixed byte slice from `reader` without copying.
+pub(super) fn read_nested_bytes<'a>(reader: &mut &'a [u8]) -> Result<&'a [u8], CoderError> {
+    let len = read_varint_len(reader)?;
+    Ok(take_bytes(reader, len)?)
+}
+
 /// Writes a byte payload, with a varint length prefix in `Nested` context.
 fn write_bytes(value: &[u8], writer: &mut Vec<u8>, context: Context) -> Result<(), CoderError> {
     if context == Context::Nested {
