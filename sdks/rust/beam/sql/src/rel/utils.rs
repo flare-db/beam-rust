@@ -70,4 +70,21 @@ impl BeamSqlRelUtils {
                 .map_err(Error::from),
         }
     }
+
+    /// Returns the inner expression inside any outer `AS` aliases.
+    pub(crate) fn strip_aliases(mut expr: &Expr) -> &Expr {
+        while let Expr::Alias(alias) = expr {
+            expr = alias.expr.as_ref();
+        }
+        expr
+    }
+
+    /// Formats a slice of logical expressions as a comma-separated list.
+    pub(crate) fn format_expr_list(expressions: &[Expr]) -> String {
+        expressions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }

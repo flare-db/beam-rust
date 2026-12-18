@@ -107,12 +107,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn builds_validated_beam_plan_for_aggregate_query() {
+        let planner = planner_with_table();
+        let plan = planner
+            .build_plan("SELECT id, COUNT(*) FROM t GROUP BY id")
+            .await
+            .expect("beam aggregate plan");
+        validate_beam_plan(&plan).expect("all nodes should be Beam extensions");
+    }
+
+    #[tokio::test]
     async fn rejects_unsupported_logical_plan_nodes() {
         let planner = planner_with_table();
         let err = planner
-            .build_plan("SELECT id, COUNT(*) FROM t GROUP BY id")
+            .build_plan("SELECT id FROM t ORDER BY id")
             .await
-            .expect_err("aggregate should be rejected");
+            .expect_err("sort should be rejected");
         assert!(
             err.to_string()
                 .contains("Beam SQL does not support logical plan node"),

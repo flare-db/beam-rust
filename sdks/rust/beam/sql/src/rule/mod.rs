@@ -19,6 +19,7 @@
 
 //! DataFusion optimizer rules that rewrite logical plans into Beam relational nodes.
 
+mod aggregate_rule;
 mod filter_rule;
 mod join_rule;
 mod projection_rule;
@@ -29,6 +30,7 @@ use std::sync::Arc;
 
 use datafusion::optimizer::OptimizerRule;
 
+pub(crate) use aggregate_rule::BeamAggregateRule;
 pub(crate) use filter_rule::BeamFilterRule;
 pub(crate) use join_rule::BeamJoinRule;
 pub(crate) use projection_rule::BeamProjectionRule;
@@ -45,6 +47,7 @@ impl BeamRuleSets {
             Arc::new(BeamFilterRule),
             Arc::new(BeamProjectionRule),
             Arc::new(BeamJoinRule),
+            Arc::new(BeamAggregateRule),
         ]
     }
 }

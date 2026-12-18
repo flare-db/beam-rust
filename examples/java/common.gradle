@@ -22,7 +22,7 @@
  */
 project.ext.preCommitRunners = ["directRunner", "flinkRunner", "sparkRunner"]
 // The following runners have configuration created but not added to preCommit
-project.ext.nonPreCommitRunners = ["dataflowRunner", "prismRunner"]
+project.ext.nonPreCommitRunners = ["dataflowRunner", "prismRunner", "portableRunner"]
 for (String runner : ext.preCommitRunners) {
   configurations.create(runner + "PreCommit")
 }
@@ -48,6 +48,7 @@ dependencies {
   dataflowRunnerPreCommit project(":runners:google-cloud-dataflow-java:worker") // v1 worker
   dataflowRunnerPreCommit project(":sdks:java:harness") // v2 worker
   prismRunnerPreCommit project(":runners:prism:java")
+  portableRunnerPreCommit project(":runners:portability:java")
 }
 
  /*

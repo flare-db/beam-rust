@@ -125,14 +125,8 @@ impl BeamRelNode for BeamFilterRel {
             .unwrap_or_default();
         let projection = self
             .projection
-            .as_ref()
-            .map(|expressions| {
-                expressions
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
+            .as_deref()
+            .map(BeamSqlRelUtils::format_expr_list)
             .unwrap_or_default();
 
         let child = as_beam_rel(&self.input)
@@ -177,14 +171,8 @@ impl UserDefinedLogicalNodeCore for BeamFilterRel {
             .unwrap_or_default();
         let projection = self
             .projection
-            .as_ref()
-            .map(|expressions| {
-                expressions
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
+            .as_deref()
+            .map(BeamSqlRelUtils::format_expr_list)
             .unwrap_or_default();
         write!(
             f,

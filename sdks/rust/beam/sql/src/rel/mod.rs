@@ -31,12 +31,14 @@ use datafusion::logical_expr::LogicalPlan;
 
 use crate::sql_transform::SqlTransformError;
 
+mod aggregate_rel;
 mod filter_rel;
 mod join_rel;
 mod scan_rel;
 mod subquery_alias_rel;
 mod utils;
 
+pub(crate) use aggregate_rel::BeamAggregationRel;
 pub(crate) use filter_rel::BeamFilterRel;
 pub(crate) use join_rel::BeamJoinRel;
 pub(crate) use scan_rel::BeamTableScanRel;
@@ -58,7 +60,7 @@ pub(crate) struct BeamPCollectionTable {
 pub(crate) struct SqlRelContext<'a> {
     /// Tables keyed by SQL table name.
     pub tables: &'a BTreeMap<String, BeamPCollectionTable>,
-    /// Number of hash partitions used when expanding join nodes.
+    /// Number of hash partitions used when expanding join and grouped aggregation nodes.
     pub partition_size: usize,
     next_transform_id: AtomicUsize,
 }
@@ -105,6 +107,8 @@ pub(crate) fn as_beam_rel(plan: &LogicalPlan) -> Result<&dyn BeamRelNode, SqlTra
             } else if let Some(rel) = node.downcast_ref::<BeamFilterRel>() {
                 Ok(rel)
             } else if let Some(rel) = node.downcast_ref::<BeamJoinRel>() {
+                Ok(rel)
+            } else if let Some(rel) = node.downcast_ref::<BeamAggregationRel>() {
                 Ok(rel)
             } else if let Some(rel) = node.downcast_ref::<BeamSubqueryAliasRel>() {
                 Ok(rel)

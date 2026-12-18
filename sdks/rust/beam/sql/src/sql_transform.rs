@@ -61,9 +61,7 @@ impl SqlTransform {
         Self::builder(query).build()
     }
 
-    /// Sets how many post-shuffle key groups one DataFusion join execution receives.
-    ///
-    /// A value of zero records a construction error during expansion.
+    /// Sets how many hash partitions shuffled join and grouped aggregation stages use.
     pub fn with_partition_size(self, size: usize) -> Self {
         self.into_builder().with_partition_size(size).build()
     }
@@ -77,7 +75,7 @@ impl SqlTransform {
     }
 }
 
-/// Stores the SQL query and join partition count before construction.
+/// Stores the SQL query and shuffle partition count before construction.
 #[derive(Clone, Debug)]
 struct SqlTransformBuilder {
     query: String,
@@ -85,7 +83,7 @@ struct SqlTransformBuilder {
 }
 
 impl SqlTransformBuilder {
-    /// Updates the number of hash partitions for joins.
+    /// Updates the number of hash partitions for shuffled stages.
     fn with_partition_size(mut self, size: usize) -> Self {
         self.partition_size = size;
         self

@@ -19,33 +19,23 @@
 
 //! Hash-partitioned Arrow join transform.
 
-use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_io::{ArrowRecordBatch, ArrowRecordBatchPCollectionExt};
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
-use beam::coders::{BeamIterable, DefaultCoder};
-use beam::internals::PipelineInternals;
-use beam::pipeline::{Pipeline, PipelineError};
+use arrow_schema::SchemaRef;
+use beam::Result;
 use beam::transforms::{
     CoGbkResult, CoGroupByKey, DoFn, KeyedPCollectionTuple, PTransform, ParDo, ProcessContext,
 };
-use beam::values::{IsBounded, PCollection, PCollectionList};
-use beam::{Error, Result};
-use datafusion::common::{DataFusionError, NullEquality};
-use datafusion::execution::TaskContext;
+use beam::values::{PCollection, PCollectionList};
+use datafusion::common::NullEquality;
 use datafusion::logical_expr::JoinType;
 use datafusion::physical_expr::PhysicalExpr;
-use datafusion::physical_expr_common::metrics;
 use datafusion::physical_plan::joins::utils::build_join_schema;
 use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
-use datafusion::physical_plan::repartition::BatchPartitioner;
-use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionContext;
-use futures::StreamExt;
+
+use crate::transform::{PartitionFn, beam_iterable_exec, execute_plan, invalid_transform_output};
 
 /// Partitions two Arrow inputs and connects matching rows with a hash join.
 pub(crate) struct Join {
@@ -56,30 +46,23 @@ pub(crate) struct Join {
 }
 
 impl Join {
-    const DEFAULT_NUM_PARTITIONS: usize = 2;
-
     /// Creates an equi-join on the left and right key expressions.
     pub(crate) fn new(
         left_expressions: Vec<Arc<dyn PhysicalExpr>>,
         right_expressions: Vec<Arc<dyn PhysicalExpr>>,
+        num_partitions: usize,
     ) -> Self {
         Self {
             left_expressions,
             right_expressions,
             join_type: JoinType::Inner,
-            num_partitions: Self::DEFAULT_NUM_PARTITIONS,
+            num_partitions,
         }
     }
 
     /// Sets the join type. The default is [`JoinType::Inner`].
     pub(crate) fn with_join_type(mut self, join_type: JoinType) -> Self {
         self.join_type = join_type;
-        self
-    }
-
-    /// Sets the number of hash partitions that each side is shuffled into.
-    pub(crate) fn with_num_partitions(mut self, num_partitions: usize) -> Self {
-        self.num_partitions = num_partitions;
         self
     }
 }
@@ -90,12 +73,15 @@ impl PTransform<PCollectionList<ArrowRecordBatch>> for Join {
     /// Expands the join into partition, co-group, and hash-join transforms.
     fn expand(&self, input: &PCollectionList<ArrowRecordBatch>) -> Self::Output {
         let (Some(left_rows), Some(right_rows)) = (input.get(0), input.get(1)) else {
-            return join_error_output(input.pipeline(), "Join requires two input PCollections");
+            return invalid_transform_output(
+                input.pipeline(),
+                "Join requires two input PCollections",
+            );
         };
         let (Some(left_schema), Some(right_schema)) =
             (left_rows.arrow_schema(), right_rows.arrow_schema())
         else {
-            return join_error_output(
+            return invalid_transform_output(
                 input.pipeline(),
                 "Join inputs need an Arrow schema; call with_arrow_schema first",
             );
@@ -126,7 +112,7 @@ impl PTransform<PCollectionList<ArrowRecordBatch>> for Join {
         let grouped = tuple.apply("CoGroupByPartition", CoGroupByKey::new());
 
         let joined = grouped.apply(
-            "HashJoinFn",
+            "HashJoin",
             ParDo::new(HashJoinFn::new(
                 self.left_expressions.clone(),
                 self.right_expressions.clone(),
@@ -209,173 +195,7 @@ impl DoFn for HashJoinFn {
             false,
         )?;
 
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(join);
-        let mut stream = plan.execute(0, self.context.task_ctx())?;
-        futures::executor::block_on(async {
-            while let Some(batch) = stream.next().await {
-                ctx.emit(ArrowRecordBatch::new(batch?))?;
-            }
-            Ok::<(), Error>(())
-        })
-    }
-}
-
-/// Bridges [`BeamIterable`] of Arrow batches into a DataFusion [`PartitionStream`].
-struct BeamIterablePartition {
-    schema: SchemaRef,
-    iterable: Mutex<Option<BeamIterable<ArrowRecordBatch>>>,
-}
-
-impl fmt::Debug for BeamIterablePartition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BeamIterablePartition")
-            .field("schema", &self.schema)
-            .finish()
-    }
-}
-
-impl PartitionStream for BeamIterablePartition {
-    fn schema(&self) -> &SchemaRef {
-        &self.schema
-    }
-
-    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let stream = match self.iterable.lock() {
-            Ok(mut guard) => match guard.take() {
-                Some(iterable) => futures::stream::iter(iterable.into_iter().map(|batch| {
-                    batch
-                        .map(ArrowRecordBatch::into_inner)
-                        .map_err(|err| DataFusionError::Execution(err.to_string()))
-                }))
-                .boxed(),
-                None => {
-                    futures::stream::once(futures::future::ready(Err(DataFusionError::Execution(
-                        "BeamIterablePartition cannot be executed more than once".to_string(),
-                    ))))
-                    .boxed()
-                }
-            },
-            Err(_) => futures::stream::once(futures::future::ready(Err(
-                DataFusionError::Execution("BeamIterablePartition lock was poisoned".to_string()),
-            )))
-            .boxed(),
-        };
-        Box::pin(RecordBatchStreamAdapter::new(
-            Arc::clone(&self.schema),
-            stream,
-        ))
-    }
-}
-
-/// Wraps a [`BeamIterable`] of Arrow batches in a streaming DataFusion [`ExecutionPlan`].
-fn beam_iterable_exec(
-    schema: SchemaRef,
-    iterable: BeamIterable<ArrowRecordBatch>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    let partition: Arc<dyn PartitionStream> = Arc::new(BeamIterablePartition {
-        schema: Arc::clone(&schema),
-        iterable: Mutex::new(Some(iterable)),
-    });
-    Ok(Arc::new(StreamingTableExec::try_new(
-        schema,
-        vec![partition],
-        None,
-        [],
-        false,
-        None,
-    )?))
-}
-
-/// Records a construction error and returns a placeholder output for a bad `Join` input.
-fn join_error_output(pipeline: &Pipeline, reason: &str) -> PCollection<ArrowRecordBatch> {
-    let name = pipeline.scope_name().unwrap_or_default();
-    pipeline.record_construction_error(PipelineError::InvalidConstruction {
-        transform_id: name.clone(),
-        reason: reason.to_string(),
-    });
-    let coder_id = ArrowRecordBatch::register_coder(pipeline);
-    pipeline
-        .add_pcollection(&format!("{name}.out"), &coder_id, IsBounded::Bounded)
-        .with_arrow_schema(&ArrowSchema::empty())
-}
-
-/// Hash-partitions every Arrow RecordBatch by its join keys.
-struct PartitionFn {
-    num_partitions: usize,
-    hash_exprs: Vec<Arc<dyn PhysicalExpr>>,
-    partitioner: Option<BatchPartitioner>,
-}
-
-impl PartitionFn {
-    /// Creates a keyed hash partitioner for Arrow batches.
-    fn new(num_partitions: usize, hash_exprs: Vec<Arc<dyn PhysicalExpr>>) -> Self {
-        Self {
-            num_partitions,
-            hash_exprs,
-            partitioner: None,
-        }
-    }
-
-    /// Partitions an Arrow RecordBatch by hashing its join keys.
-    ///
-    /// Each output contains a partition ID and the subset of rows
-    /// belonging to that hash partition.
-    fn partition_batch(&mut self, batch: RecordBatch) -> Result<Vec<(i32, RecordBatch)>> {
-        let partitioner = self
-            .partitioner
-            .as_mut()
-            .ok_or_else(|| Error::msg("PartitionFn::setup was not called"))?;
-
-        partitioner
-            .partition_iter(batch)
-            .map_err(Error::from)?
-            .map(|piece| {
-                piece
-                    .map(|(id, batch)| (id as i32, batch))
-                    .map_err(Error::from)
-            })
-            .collect()
-    }
-}
-
-impl Clone for PartitionFn {
-    /// Clones the configuration; the new instance builds its own partitioner in `setup`.
-    fn clone(&self) -> Self {
-        Self {
-            num_partitions: self.num_partitions,
-            hash_exprs: self.hash_exprs.clone(),
-            partitioner: None,
-        }
-    }
-}
-
-impl DoFn for PartitionFn {
-    type In = ArrowRecordBatch;
-    type Out = (i32, ArrowRecordBatch);
-
-    /// Creates the hash partitioner before bundle processing.
-    fn setup(&mut self) -> Result {
-        self.partitioner = Some(
-            BatchPartitioner::new_hash_partitioner(
-                self.hash_exprs.clone(),
-                self.num_partitions,
-                metrics::Time::new(),
-            )
-            .map_err(Error::from)?,
-        );
-        Ok(())
-    }
-
-    /// Emits each hash partition batch with its partition ID.
-    fn process_element(
-        &mut self,
-        batch: Self::In,
-        ctx: &mut ProcessContext<'_, Self::Out>,
-    ) -> Result {
-        for (id, piece) in self.partition_batch(batch.into_inner())? {
-            ctx.emit((id, ArrowRecordBatch::new(piece)))?;
-        }
-        Ok(())
+        ctx.emit_all(execute_plan(&join, self.context.task_ctx())?)
     }
 }
 
@@ -389,8 +209,10 @@ mod tests {
     use beam::coders::BeamIterable;
     use datafusion::common::NullEquality;
     use datafusion::physical_expr::expressions::col;
+    use datafusion::physical_plan::ExecutionPlan;
     use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
     use datafusion::prelude::SessionContext;
+    use futures::StreamExt;
 
     use super::*;
 

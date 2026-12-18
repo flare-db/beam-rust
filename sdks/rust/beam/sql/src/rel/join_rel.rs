@@ -119,9 +119,8 @@ impl BeamRelNode for BeamJoinRel {
         let input = PCollectionList::of(left).and(right);
         let joined = input.apply(
             context.transform_name("HashJoin"),
-            Join::new(left_expressions, right_expressions)
-                .with_join_type(self.join_type)
-                .with_num_partitions(context.partition_size),
+            Join::new(left_expressions, right_expressions, context.partition_size)
+                .with_join_type(self.join_type),
         );
         Ok(joined.with_arrow_schema(self.output_schema.inner()))
     }
